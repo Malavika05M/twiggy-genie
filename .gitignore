@@ -1,2 +1,16 @@
+# Secrets
+.env
+
+# Virtual environment
 venv/
 venv/bin
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite database & eval output
+*.db
+twiggy.db
+eval_results.json

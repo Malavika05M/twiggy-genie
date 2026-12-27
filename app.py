@@ -3,8 +3,9 @@ import uvicorn
 from pydantic import BaseModel
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
+import agent
 import core
 
 # --- Pydantic Output Models ---
@@ -176,10 +177,14 @@ async def rest_track(u, req):
 async def rest_cancel(u, req):
     return core.cancel(u, req.path_params["order_id"])
 
+async def index(req):
+    return FileResponse("static/index.html")
+
 # --- App & Auth Middleware ---
 
 app = mcp.streamable_http_app()
 app.router.routes += [
+    Route("/", index, methods=["GET"]),
     Route("/api/eval/token", api(core.create_user), methods=["POST"]),
     Route("/api/signup", api(lambda b: core.create_user(b["profile"], b["email"], b["password"])), methods=["POST"]),
     Route("/api/login", api(lambda b: core.login(b["email"], b["password"])), methods=["POST"]),
@@ -191,6 +196,8 @@ app.router.routes += [
     Route("/api/place", authed(rest_place), methods=["POST"]),
     Route("/api/track/{order_id}", authed(rest_track), methods=["GET"]),
     Route("/api/cancel/{order_id}", authed(rest_cancel), methods=["POST"]),
+    Route("/api/chat", agent.chat_endpoint, methods=["POST"]),
+    Route("/api/confirm", agent.confirm_endpoint, methods=["POST"]),
 ]
 
 class Guard:

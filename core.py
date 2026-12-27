@@ -159,3 +159,10 @@ def cancel(u, order_id):
         if track(u, order_id)["status"] not in STEPS[:2]: raise Refused("too late to cancel")
         with db: db.execute("update orders set cancelled=1 where id=?", (order_id,))
     return track(u, order_id)
+
+def with_extra_allergens(u, extra):
+    """Stricter-only session filter: unions extra valid allergens with the user's profile."""
+    add = {ALIAS.get(a.lower(), a.lower()) for a in extra} & ALLERGENS
+    if not add or add <= set(u["allergens"]):
+        return u
+    return {**u, "allergens": sorted(set(u["allergens"]) | add)}

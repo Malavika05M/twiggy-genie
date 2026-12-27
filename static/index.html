@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Twiggy Genie — AI Food Ordering</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: { sans: ['"Plus Jakarta Sans"', 'sans-serif'] },
+          colors: {
+            cream: '#FAF8F5',
+            coral: { 50: '#FFF4F0', 100: '#FFE4D9', 500: '#FF5A1F', 600: '#E54810' },
+          },
+          boxShadow: {
+            soft: '0 8px 30px rgba(15, 23, 42, 0.05)',
+            card: '0 2px 12px rgba(15, 23, 42, 0.04)',
+          }
+        }
+      }
+    };
+  </script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body { background: #FAF8F5; color: #0F172A; }
+    .scrollbar-thin::-webkit-scrollbar { width: 5px; height: 5px; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: #E2E8F0; border-radius: 999px; }
+    @keyframes pulseDot { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
+    .dot { animation: pulseDot 1.2s infinite ease-in-out; }
+    .dot:nth-child(2) { animation-delay: 0.15s; }
+    .dot:nth-child(3) { animation-delay: 0.3s; }
+  </style>
+</head>
+<body class="antialiased selection:bg-coral-100 selection:text-coral-600">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
+    const DIETS = [
+      { id: "veg", label: "Veg" },
+      { id: "jain", label: "Jain" },
+      { id: "eggetarian", label: "Egg" },
+      { id: "nonveg", label: "Non-Veg" },
+    ];
+    const ALLERGENS = [
+      { id: "peanut", label: "Peanut" },
+      { id: "tree_nut", label: "Tree Nut" },
+      { id: "dairy", label: "Dairy" },
+      { id: "gluten", label: "Gluten" },
+      { id: "soy", label: "Soy" },
+      { id: "egg", label: "Egg" },
+      { id: "shellfish", label: "Shellfish" },
+    ];
+    const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
+    const QUICK_PROMPTS = [
+      "Spicy veg under ₹300 in 30 mins",
+      "Light Jain lunch nearby",
+      "Best rated South Indian under ₹400",
+      "Make it two",
+    ];
+
+    function App() {
+      const [token, setToken] = useState(() => localStorage.getItem("twiggy_token") || "");
+      const [userLabel, setUserLabel] = useState(() => localStorage.getItem("twiggy_label") || "");
+      const [authMode, setAuthMode] = useState("signup");
+
+      // Auth form state
+      const [email, setEmail] = useState("");
+      const [password, setPassword] = useState("");
+      const [city, setCity] = useState("Bengaluru");
+      const [diet, setDiet] = useState("veg");
+      const [budget, setBudget] = useState(500);
+      const [address, setAddress] = useState("");
+      const [allergens, setAllergens] = useState(["peanut"]);
+      const [authError, setAuthError] = useState("");
+      const [authLoading, setAuthLoading] = useState(false);
+
+      // Chat & Commerce state
+      const [messages, setMessages] = useState([
+        {
+          id: "welcome",
+          role: "bot",
+          text: "Hi! I'm Genie. Tell me what you're craving—spice level, budget, or delivery time—and I'll build your cart safely.",
+        },
+      ]);
+      const [input, setInput] = useState("");
+      const [sending, setSending] = useState(false);
+      const [cart, setCart] = useState({ items: [], total: 0, eta_minutes: 0, over_budget: false });
+      const [pendingPreview, setPendingPreview] = useState(null);
+      const [confirming, setConfirming] = useState(false);
+      const [order, setOrder] = useState(null);
+
+      const bottomRef = useRef(null);
+      const pollRef = useRef(null);
+
+      useEffect(() => {
+        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, [messages, sending]);
+
+      useEffect(() => {
+        if (!token) return;
+        refreshCart();
+        const savedOrder = localStorage.getItem("twiggy_order");
+        if (savedOrder) startPolling(savedOrder);
+        return () => clearInterval(pollRef.current);
+      }, [token]);
+
+      function toggleAllergen(id) {
+        setAllergens((prev) => (prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]));
+      }
+
+      function buildProfile() {
+        const p = { city, diet, budget: Number(budget) || 500, allergens };
+        if (address.trim()) p.address = address.trim();
+        return p;
+      }
+
+      function loginSuccess(tok, label) {
+        localStorage.setItem("twiggy_token", tok);
+        localStorage.setItem("twiggy_label", label);
+        setUserLabel(label);
+        setToken(tok);
+      }
+
+      async function handleAuth(e) {
+        e.preventDefault();
+        setAuthError("");
+        setAuthLoading(true);
+        try {
+          const url = authMode === "signup" ? "/api/signup" : "/api/login";
+          const payload = authMode === "signup" ? { email, password, profile: buildProfile() } : { email, password };
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Authentication failed");
+          loginSuccess(data.token, email);
+        } catch (err) {
+          setAuthError(err.message);
+        } finally {
+          setAuthLoading(false);
+        }
+      }
+
+      async function handleQuickDemo() {
+        setAuthError("");
+        setAuthLoading(true);
+        try {
+          const res = await fetch("/api/eval/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(buildProfile()),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Demo login failed");
+          loginSuccess(data.token, `${city} • ${diet.toUpperCase()}`);
+        } catch (err) {
+          setAuthError(err.message);
+        } finally {
+          setAuthLoading(false);
+        }
+      }
+
+      function logout() {
+        clearInterval(pollRef.current);
+        localStorage.removeItem("twiggy_token");
+        localStorage.removeItem("twiggy_label");
+        localStorage.removeItem("twiggy_order");
+        setToken("");
+        setOrder(null);
+        setPendingPreview(null);
+        setCart({ items: [], total: 0, eta_minutes: 0, over_budget: false });
+      }
+
+      async function refreshCart() {
+        const res = await fetch("/api/cart", { headers: { Authorization: `Bearer ${token}` } });
+        if (res.status === 401) return logout();
+        if (res.ok) setCart(await res.json());
+      }
+
+      async function updateQty(dishId, qty) {
+        const res = await fetch("/api/cart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ dish_id: dishId, quantity: qty }),
+        });
+        if (res.ok) {
+          setPendingPreview(null);
+          setCart(await res.json());
+        }
+      }
+
+      async function sendMessage(text) {
+        const msg = (text ?? input).trim();
+        if (!msg || sending) return;
+        setInput("");
+        setSending(true);
+        setMessages((prev) => [...prev, { id: Date.now() + "-u", role: "user", text: msg }]);
+
+        const botId = Date.now() + "-b";
+        let botAdded = false;
+
+        try {
+          const res = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ message: msg }),
+          });
+          if (res.status === 401) return logout();
+          if (!res.ok) {
+            const err = await res.json();
+            setMessages((prev) => [...prev, { id: botId, role: "bot", text: `Error: ${err.error || res.statusText}` }]);
+            return;
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const frames = buf.split("\n\n");
+            buf = frames.pop();
+
+            for (const frame of frames) {
+              if (!frame.trim()) continue;
+              let event = "message", dataStr = "";
+              for (const line of frame.split("\n")) {
+                if (line.startsWith("event:")) event = line.slice(6).trim();
+                if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+              }
+              if (!dataStr) continue;
+              const data = JSON.parse(dataStr);
+
+              if (event === "tool_call") {
+                setMessages((prev) => [
+                  ...prev,
+                  { id: Date.now() + "-" + Math.random(), role: "tool", name: data.name, args: data.args, result: null },
+                ]);
+              } else if (event === "tool_result") {
+                setMessages((prev) => {
+                  const copy = [...prev];
+                  for (let i = copy.length - 1; i >= 0; i--) {
+                    if (copy[i].role === "tool" && copy[i].name === data.name && copy[i].result === null) {
+                      copy[i] = { ...copy[i], result: data.error ? { error: data.error } : data.result, isError: !!data.error };
+                      break;
+                    }
+                  }
+                  return copy;
+                });
+              } else if (event === "preview") {
+                setPendingPreview(data);
+              } else if (event === "text") {
+                if (!botAdded) {
+                  botAdded = true;
+                  setMessages((prev) => [...prev, { id: botId, role: "bot", text: data.delta }]);
+                } else {
+                  setMessages((prev) => prev.map((m) => (m.id === botId ? { ...m, text: m.text + data.delta } : m)));
+                }
+              } else if (event === "done") {
+                if (data.cart) setCart(data.cart);
+                setPendingPreview(data.pending_preview || null);
+              } else if (event === "error") {
+                setMessages((prev) => [...prev, { id: Date.now() + "-e", role: "bot", text: `Error: ${data.error}` }]);
+              }
+            }
+          }
+        } catch (err) {
+          setMessages((prev) => [...prev, { id: Date.now() + "-e", role: "bot", text: `Network error: ${err.message}` }]);
+        } finally {
+          setSending(false);
+        }
+      }
+
+      async function handleConfirm() {
+        setConfirming(true);
+        try {
+          const res = await fetch("/api/confirm", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setMessages((prev) => [...prev, { id: Date.now() + "-c", role: "bot", text: `Confirm error: ${data.error}` }]);
+            return;
+          }
+          if (data.status === "needs_high_value_confirmation") {
+            setPendingPreview((prev) => ({ ...prev, high_value_acknowledged: true }));
+            setMessages((prev) => [...prev, { id: Date.now() + "-hv", role: "bot", text: data.message }]);
+            return;
+          }
+          setPendingPreview(null);
+          refreshCart();
+          setMessages((prev) => [
+            ...prev,
+            { id: Date.now() + "-ok", role: "bot", text: `Order ${data.order_id} placed! Tracking it live on the right.` },
+          ]);
+          startPolling(data.order_id, data);
+        } finally {
+          setConfirming(false);
+        }
+      }
+
+      function startPolling(orderId, initial) {
+        localStorage.setItem("twiggy_order", orderId);
+        if (initial) setOrder(initial);
+        clearInterval(pollRef.current);
+        const poll = async () => {
+          const res = await fetch(`/api/track/${orderId}`, { headers: { Authorization: `Bearer ${token}` } });
+          if (!res.ok) return;
+          const data = await res.json();
+          setOrder(data);
+          if (data.status === "DELIVERED" || data.status === "CANCELLED") clearInterval(pollRef.current);
+        };
+        poll();
+        pollRef.current = setInterval(poll, 5000);
+      }
+
+      async function handleCancel() {
+        if (!order) return;
+        const res = await fetch(`/api/cancel/${order.order_id}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json();
+        if (res.ok) setOrder(data);
+        else setMessages((prev) => [...prev, { id: Date.now() + "-x", role: "bot", text: `Cancel failed: ${data.error}` }]);
+      }
+
+      // --- AUTH SCREEN ---
+      if (!token) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-4 bg-gradient-to-b from-coral-50/70 via-cream to-cream">
+            <div className="w-full max-w-md bg-white rounded-3xl shadow-soft border border-slate-100 p-7">
+              <div className="flex items-center gap-3 mb-6">
+                <div className="w-11 h-11 rounded-2xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-xl shadow-md shadow-coral-500/25">
+                  T
+                </div>
+                <div>
+                  <h1 className="text-xl font-extrabold tracking-tight text-slate-900">Twiggy Genie</h1>
+                  <p className="text-xs text-slate-500">Safe, constraint-aware AI food ordering</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl mb-5">
+                {["signup", "login"].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => { setAuthMode(m); setAuthError(""); }}
+                    className={`py-2 text-xs font-bold rounded-lg transition ${
+                      authMode === m ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                    }`}
+                  >
+                    {m === "signup" ? "Create Account" : "Sign In"}
+                  </button>
+                ))}
+              </div>
+
+              <form onSubmit={handleAuth} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Email</label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500 focus:ring-2 focus:ring-coral-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500 focus:ring-2 focus:ring-coral-100"
+                  />
+                </div>
+
+                {authMode === "signup" && (
+                  <div className="space-y-3.5 pt-1">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">City</label>
+                        <select
+                          value={city}
+                          onChange={(e) => setCity(e.target.value)}
+                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-coral-500"
+                        >
+                          {CITIES.map((c) => <option key={c}>{c}</option>)}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Default Budget (₹)</label>
+                        <input
+                          type="number"
+                          min="50"
+                          value={budget}
+                          onChange={(e) => setBudget(e.target.value)}
+                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Diet Preference</label>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {DIETS.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => setDiet(d.id)}
+                            className={`py-2 rounded-xl text-xs font-semibold border transition ${
+                              diet === d.id
+                                ? "bg-coral-500 text-white border-coral-500 shadow-sm"
+                                : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Allergens to Block</label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {ALLERGENS.map((a) => {
+                          const active = allergens.includes(a.id);
+                          return (
+                            <button
+                              key={a.id}
+                              type="button"
+                              onClick={() => toggleAllergen(a.id)}
+                              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition ${
+                                active
+                                  ? "bg-slate-900 text-white border-slate-900"
+                                  : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                              }`}
+                            >
+                              {active ? "✓ " : ""}{a.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Address (optional)</label>
+                      <input
+                        type="text"
+                        value={address}
+                        onChange={(e) => setAddress(e.target.value)}
+                        placeholder={`${city} centre`}
+                        className="w-full px-3.5 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {authError && (
+                  <div className="text-xs font-medium text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">
+                    {authError}
+                  </div>
+                )}
+
+                <div className="flex gap-2.5 pt-2">
+                  <button
+                    type="submit"
+                    disabled={authLoading}
+                    className="flex-1 py-2.5 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold shadow-md shadow-coral-500/20 transition disabled:opacity-50"
+                  >
+                    {authMode === "signup" ? "Get Started" : "Sign In"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={handleQuickDemo}
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold transition"
+                  >
+                    Quick Demo
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      }
+
+      // --- MAIN WORKSPACE ---
+      const stepIdx = order ? STEPS.indexOf(order.status) : -1;
+
+      return (
+        <div className="h-screen flex flex-col bg-cream">
+          {/* Top Bar */}
+          <header className="h-16 px-6 bg-white/90 backdrop-blur border-b border-slate-200/70 flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-lg shadow-sm shadow-coral-500/30">
+                T
+              </div>
+              <div>
+                <div className="font-extrabold text-slate-900 leading-tight">Twiggy Genie</div>
+                <div className="text-[11px] font-medium text-slate-400">MCP-Powered Food Concierge</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 text-xs font-semibold text-slate-600">
+                <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                {userLabel || "Signed in"}
+              </span>
+              <button
+                onClick={logout}
+                className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition"
+              >
+                Log out
+              </button>
+            </div>
+          </header>
+
+          {/* Content Grid */}
+          <div className="flex-1 min-h-0 max-w-7xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-5">
+            {/* Chat Column */}
+            <section className="lg:col-span-8 flex flex-col min-h-0 bg-white rounded-3xl shadow-soft border border-slate-100 overflow-hidden">
+              <div className="flex-1 overflow-y-auto scrollbar-thin p-5 space-y-3.5">
+                {messages.map((m) => {
+                  if (m.role === "tool") {
+                    return (
+                      <details key={m.id} className="group max-w-[85%]">
+                        <summary className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-slate-600 cursor-pointer list-none transition">
+                          <span className={`w-2 h-2 rounded-full ${m.isError ? "bg-red-500" : m.result ? "bg-emerald-500" : "bg-amber-400 animate-pulse"}`}></span>
+                          <span>{m.name}</span>
+                          <span className="text-slate-400 font-normal truncate max-w-[220px]">
+                            {Object.keys(m.args || {}).length ? JSON.stringify(m.args) : ""}
+                          </span>
+                        </summary>
+                        <pre className="mt-2 p-3 rounded-2xl bg-slate-900 text-slate-100 text-[11px] overflow-x-auto max-h-48 scrollbar-thin">
+                          {m.result ? JSON.stringify(m.result, null, 2) : "Running..."}
+                        </pre>
+                      </details>
+                    );
+                  }
+                  const isUser = m.role === "user";
+                  return (
+                    <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+                      <div
+                        className={`max-w-[82%] px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
+                          isUser
+                            ? "bg-coral-500 text-white rounded-br-md shadow-sm shadow-coral-500/20"
+                            : "bg-slate-50 text-slate-800 border border-slate-100 rounded-bl-md"
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                    </div>
+                  );
+                })}
+                {sending && (
+                  <div className="flex justify-start">
+                    <div className="px-4 py-3 rounded-2xl bg-slate-50 border border-slate-100 flex items-center gap-1.5">
+                      <span className="dot w-2 h-2 rounded-full bg-coral-500"></span>
+                      <span className="dot w-2 h-2 rounded-full bg-coral-500"></span>
+                      <span className="dot w-2 h-2 rounded-full bg-coral-500"></span>
+                    </div>
+                  </div>
+                )}
+                <div ref={bottomRef} />
+              </div>
+
+              {/* Quick Prompts + Composer */}
+              <div className="p-4 border-t border-slate-100 bg-white">
+                <div className="flex gap-2 overflow-x-auto pb-2.5 scrollbar-thin">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      disabled={sending}
+                      onClick={() => sendMessage(q)}
+                      className="shrink-0 px-3 py-1.5 rounded-full bg-cream hover:bg-coral-50 hover:text-coral-600 border border-slate-200/80 text-xs font-medium text-slate-600 transition"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => { e.preventDefault(); sendMessage(); }}
+                  className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-1.5 focus-within:border-coral-500 focus-within:ring-2 focus-within:ring-coral-100 transition"
+                >
+                  <input
+                    type="text"
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    placeholder="Ask Genie for food, edits, or order updates..."
+                    className="flex-1 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sending || !input.trim()}
+                    className="px-5 py-2 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold shadow-sm shadow-coral-500/25 transition disabled:opacity-40"
+                  >
+                    Send
+                  </button>
+                </form>
+              </div>
+            </section>
+
+            {/* Right Sidebar: Cart + Order Tracker */}
+            <aside className="lg:col-span-4 flex flex-col gap-4 min-h-0 overflow-y-auto scrollbar-thin">
+              {/* Live Cart Card */}
+              <div className="bg-white rounded-3xl shadow-soft border border-slate-100 p-5">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="font-extrabold text-base text-slate-900">Your Cart</h2>
+                  {cart.eta_minutes > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-coral-50 text-coral-600 text-xs font-bold">
+                      ~{cart.eta_minutes} min
+                    </span>
+                  )}
+                </div>
+
+                {!cart.items || cart.items.length === 0 ? (
+                  <div className="py-8 text-center">
+                    <div className="text-2xl mb-1">🍽️</div>
+                    <p className="text-xs font-medium text-slate-400">Your cart is empty. Ask Genie to add something!</p>
+                  </div>
+                ) : (
+                  <div>
+                    <div className="divide-y divide-slate-100">
+                      {cart.items.map((it) => (
+                        <div key={it.dish_id} className="py-3 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-slate-800 truncate">{it.name}</div>
+                            <div className="text-xs text-slate-400">₹{it.price} × {it.qty}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5 bg-slate-100 rounded-xl p-1 shrink-0">
+                            <button
+                              onClick={() => updateQty(it.dish_id, it.qty - 1)}
+                              className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs shadow-sm hover:text-coral-600"
+                            >
+                              −
+                            </button>
+                            <span className="w-5 text-center text-xs font-bold">{it.qty}</span>
+                            <button
+                              onClick={() => updateQty(it.dish_id, it.qty + 1)}
+                              className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs shadow-sm hover:text-coral-600"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-dashed border-slate-200 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-500">Total</span>
+                      <div className="flex items-center gap-2">
+                        {cart.over_budget && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                            Over budget
+                          </span>
+                        )}
+                        <span className="text-lg font-extrabold text-slate-900">₹{cart.total}</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {pendingPreview && (
+                  <div className="mt-4 p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200/70">
+                    <p className="text-xs font-semibold text-emerald-900 mb-2.5">
+                      {pendingPreview.high_value_acknowledged
+                        ? `Order is ₹${pendingPreview.total} (> ₹2,000). Click once more to confirm.`
+                        : pendingPreview.needs_high_value_confirmation
+                        ? `High-value order (₹${pendingPreview.total}). Needs two confirmations.`
+                        : `Preview ready — ₹${pendingPreview.total}. Confirm to place order.`}
+                    </p>
+                    <button
+                      disabled={confirming}
+                      onClick={handleConfirm}
+                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition disabled:opacity-50"
+                    >
+                      {pendingPreview.high_value_acknowledged ? "Confirm Again (> ₹2,000)" : "Yes, Place Order"}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Order Tracker Card */}
+              {order && (
+                <div className="bg-white rounded-3xl shadow-soft border border-slate-100 p-5">
+                  <div className="flex items-center justify-between mb-3">
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Live Order</div>
+                      <div className="font-extrabold text-sm text-slate-900">{order.order_id}</div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                        order.status === "CANCELLED"
+                          ? "bg-red-100 text-red-700"
+                          : "bg-emerald-100 text-emerald-700"
+                      }`}
+                    >
+                      {order.status.replaceAll("_", " ")}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1.5 my-3">
+                    {STEPS.map((s, i) => (
+                      <div
+                        key={s}
+                        className={`h-1.5 rounded-full transition-all ${
+                          order.status === "CANCELLED"
+                            ? "bg-red-400"
+                            : i <= stepIdx
+                            ? "bg-emerald-500"
+                            : "bg-slate-200"
+                        }`}
+                      />
+                    ))}
+                  </div>
+
+                  <div className="text-xs text-slate-500 mb-3">
+                    {order.items.map((i) => `${i.qty}× ${i.name}`).join(", ")} • <strong className="text-slate-800">₹{order.total}</strong>
+                  </div>
+
+                  {(order.status === "PLACED" || order.status === "ACCEPTED") && (
+                    <button
+                      onClick={handleCancel}
+                      className="w-full py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold transition"
+                    >
+                      Cancel Order
+                    </button>
+                  )}
+                </div>
+              )}
+            </aside>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
