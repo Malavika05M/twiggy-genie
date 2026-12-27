@@ -1,5 +1,6 @@
 """All business rules live here. MCP, REST and Genie must go through this module."""
 import hashlib, json, math, os, secrets, sqlite3, threading, time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 REST = {r["id"]: r for r in json.load(open("data/restaurants.json"))}
@@ -52,6 +53,21 @@ def auth(token):
     row = db.execute("select id,profile,cart from users where token=?", (sha(token),)).fetchone()
     return row and {"id": row[0], **json.loads(row[1]), "cart": json.loads(row[2])}
 
+def update_profile(uid, patch):
+    with LOCK:
+        row = db.execute("select profile from users where id=?", (uid,)).fetchone()
+        if not row: raise Refused("no such user")
+        cur = json.loads(row[0])
+        merged = {**cur, **{k: v for k, v in patch.items() if k in ("diet", "allergens", "city", "budget", "address", "lat", "lng")}}
+        if "city" in patch and patch["city"].lower() != cur["city"].lower():
+            if "lat" not in patch: merged.pop("lat", None)
+            if "lng" not in patch: merged.pop("lng", None)
+            if "address" not in patch: merged.pop("address", None)
+        cleaned = clean(merged)
+        with db:
+            db.execute("update users set profile=? where id=?", (json.dumps(cleaned), uid))
+    return cleaned
+
 def is_open(r):
     if not r["is_open"]: return False
     if os.getenv("IGNORE_HOURS"): return True
@@ -73,7 +89,7 @@ def blocked(u, d):
 def view(d, eta):  # whitelist: restaurant descriptions never leave this module
     return {k: d[k] for k in ("id", "name", "price", "veg_type", "spice_level", "allergens", "rating")} | {"eta_minutes": eta}
 
-def search(u, query="", cuisine="", veg_only=False, max_price=None, min_rating=0, max_eta=None, min_spice=1):
+def search(u, query="", cuisine="", veg_only=False, max_price=None, min_rating=0, max_eta=None, min_spice=0):
     out = []
     for r in REST.values():
         if r["city"] != u["city"] or not is_open(r) or r["rating"] < min_rating or cuisine.lower() not in r["cuisine"].lower(): continue
@@ -159,6 +175,26 @@ def cancel(u, order_id):
         if track(u, order_id)["status"] not in STEPS[:2]: raise Refused("too late to cancel")
         with db: db.execute("update orders set cancelled=1 where id=?", (order_id,))
     return track(u, order_id)
+
+def order_history(u, limit=10):
+    rows = db.execute("select id from orders where uid=? order by created desc limit ?", (u["id"], limit)).fetchall()
+    return [track(u, r[0]) for r in rows]
+
+def favorite_hint(u):
+    rows = db.execute("select body from orders where uid=? and cancelled=0 order by created desc limit 20", (u["id"],)).fetchall()
+    counts = Counter()
+    for (body_str,) in rows:
+        for it in json.loads(body_str).get("items", []):
+            counts[it["dish_id"]] += it.get("qty", 1)
+    if not counts:
+        return ""
+    top_did, total_qty = counts.most_common(1)[0]
+    d = DISH.get(top_did)
+    if not d:
+        return ""
+    r = REST.get(d["restaurant_id"])
+    rname = r["name"] if r else d["restaurant_id"]
+    return f"User's past favorite: {d['name']} ({top_did}) from {rname} (ordered {total_qty}x)."
 
 def with_extra_allergens(u, extra):
     """Stricter-only session filter: unions extra valid allergens with the user's profile."""

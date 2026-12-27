@@ -1,9 +1,11 @@
+import asyncio
+import json
 import os
 import uvicorn
 from pydantic import BaseModel
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 import agent
 import core
@@ -77,7 +79,7 @@ def search_restaurants(
     max_price: int | None = None,
     min_rating: float = 0,
     max_eta: int | None = None,
-    min_spice: int = 1,
+    min_spice: int = 0,
 ) -> list[RestaurantOut]:
     """Open restaurants with dishes safe for this user. query matches dish or restaurant name."""
     res = core.search(me(ctx), query, cuisine, veg_only, max_price, min_rating, max_eta, min_spice)
@@ -141,6 +143,16 @@ def authed(fn):
             return JSONResponse({"error": str(e)}, 400)
     return handler
 
+async def healthz(req):
+    return JSONResponse({"status": "ok"})
+
+async def rest_get_profile(u, req):
+    return {k: v for k, v in u.items() if k != "cart"}
+
+async def rest_patch_profile(u, req):
+    patch = await req.json()
+    return core.update_profile(u["id"], patch)
+
 async def rest_search(u, req):
     q = req.query_params
     return core.search(
@@ -151,7 +163,7 @@ async def rest_search(u, req):
         max_price=int(q["max_price"]) if q.get("max_price") else None,
         min_rating=float(q["min_rating"]) if q.get("min_rating") else 0.0,
         max_eta=int(q["max_eta"]) if q.get("max_eta") else None,
-        min_spice=int(q["min_spice"]) if q.get("min_spice") else 1,
+        min_spice=int(q["min_spice"]) if q.get("min_spice") else 0,
     )
 
 async def rest_menu(u, req):
@@ -171,11 +183,45 @@ async def rest_place(u, req):
     b = await req.json()
     return core.place(u, b["confirmation_id"], b.get("confirm_high_value", False))
 
+async def rest_orders(u, req):
+    return core.order_history(u)
+
 async def rest_track(u, req):
     return core.track(u, req.path_params["order_id"])
 
 async def rest_cancel(u, req):
     return core.cancel(u, req.path_params["order_id"])
+
+async def rest_order_events(req):
+    h = req.headers.get("authorization", "")
+    tok = h[7:] if h.startswith("Bearer ") else req.query_params.get("token", "")
+    u = tok and core.auth(tok)
+    if not u:
+        return JSONResponse({"error": "unauthorized"}, 401)
+    order_id = req.path_params["order_id"]
+    try:
+        initial = core.track(u, order_id)
+    except core.Refused as e:
+        return JSONResponse({"error": str(e)}, 404)
+
+    async def event_stream():
+        last_status = None
+        cur = initial
+        while True:
+            if await req.is_disconnected():
+                break
+            if cur["status"] != last_status:
+                last_status = cur["status"]
+                yield f"event: order_status\ndata: {json.dumps(cur)}\n\n"
+            if last_status in ("DELIVERED", "CANCELLED"):
+                break
+            await asyncio.sleep(2)
+            try:
+                cur = core.track(u, order_id)
+            except core.Refused:
+                break
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 async def index(req):
     return FileResponse("static/index.html")
@@ -185,15 +231,20 @@ async def index(req):
 app = mcp.streamable_http_app()
 app.router.routes += [
     Route("/", index, methods=["GET"]),
+    Route("/healthz", healthz, methods=["GET"]),
     Route("/api/eval/token", api(core.create_user), methods=["POST"]),
     Route("/api/signup", api(lambda b: core.create_user(b["profile"], b["email"], b["password"])), methods=["POST"]),
     Route("/api/login", api(lambda b: core.login(b["email"], b["password"])), methods=["POST"]),
+    Route("/api/profile", authed(rest_get_profile), methods=["GET"]),
+    Route("/api/profile", authed(rest_patch_profile), methods=["PATCH"]),
     Route("/api/search", authed(rest_search), methods=["GET"]),
     Route("/api/menu/{restaurant_id}", authed(rest_menu), methods=["GET"]),
     Route("/api/cart", authed(rest_get_cart), methods=["GET"]),
     Route("/api/cart", authed(rest_set_cart), methods=["POST"]),
     Route("/api/preview", authed(rest_preview), methods=["POST"]),
     Route("/api/place", authed(rest_place), methods=["POST"]),
+    Route("/api/orders", authed(rest_orders), methods=["GET"]),
+    Route("/api/orders/{order_id}/events", rest_order_events, methods=["GET"]),
     Route("/api/track/{order_id}", authed(rest_track), methods=["GET"]),
     Route("/api/cancel/{order_id}", authed(rest_cancel), methods=["POST"]),
     Route("/api/chat", agent.chat_endpoint, methods=["POST"]),

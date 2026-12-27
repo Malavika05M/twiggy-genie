@@ -17,10 +17,7 @@
             cream: '#FAF8F5',
             coral: { 50: '#FFF4F0', 100: '#FFE4D9', 500: '#FF5A1F', 600: '#E54810' },
           },
-          boxShadow: {
-            soft: '0 8px 30px rgba(15, 23, 42, 0.05)',
-            card: '0 2px 12px rgba(15, 23, 42, 0.04)',
-          }
+          boxShadow: { soft: '0 8px 30px rgba(15, 23, 42, 0.05)' }
         }
       }
     };
@@ -73,7 +70,7 @@
       const [userLabel, setUserLabel] = useState(() => localStorage.getItem("twiggy_label") || "");
       const [authMode, setAuthMode] = useState("signup");
 
-      // Auth form state
+      // Auth / Profile form state
       const [email, setEmail] = useState("");
       const [password, setPassword] = useState("");
       const [city, setCity] = useState("Bengaluru");
@@ -83,6 +80,10 @@
       const [allergens, setAllergens] = useState(["peanut"]);
       const [authError, setAuthError] = useState("");
       const [authLoading, setAuthLoading] = useState(false);
+
+      // Profile editor modal
+      const [showProfile, setShowProfile] = useState(false);
+      const [profileMsg, setProfileMsg] = useState("");
 
       // Chat & Commerce state
       const [messages, setMessages] = useState([
@@ -100,7 +101,9 @@
       const [order, setOrder] = useState(null);
 
       const bottomRef = useRef(null);
+      const esRef = useRef(null);
       const pollRef = useRef(null);
+      const lastStatusRef = useRef(null);
 
       useEffect(() => {
         bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -109,10 +112,16 @@
       useEffect(() => {
         if (!token) return;
         refreshCart();
+        loadProfile();
         const savedOrder = localStorage.getItem("twiggy_order");
-        if (savedOrder) startPolling(savedOrder);
-        return () => clearInterval(pollRef.current);
+        if (savedOrder) startTracking(savedOrder);
+        return () => stopTracking();
       }, [token]);
+
+      function stopTracking() {
+        if (esRef.current) { esRef.current.close(); esRef.current = null; }
+        if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+      }
 
       function toggleAllergen(id) {
         setAllergens((prev) => (prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]));
@@ -122,6 +131,31 @@
         const p = { city, diet, budget: Number(budget) || 500, allergens };
         if (address.trim()) p.address = address.trim();
         return p;
+      }
+
+      async function loadProfile() {
+        const res = await fetch("/api/profile", { headers: { Authorization: `Bearer ${token}` } });
+        if (!res.ok) return;
+        const p = await res.json();
+        setCity(p.city || "Bengaluru");
+        setDiet(p.diet || "veg");
+        setBudget(p.budget || 500);
+        setAddress(p.address || "");
+        setAllergens(p.allergens || []);
+      }
+
+      async function saveProfile(e) {
+        e.preventDefault();
+        setProfileMsg("");
+        const res = await fetch("/api/profile", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(buildProfile()),
+        });
+        const data = await res.json();
+        if (!res.ok) { setProfileMsg(`Error: ${data.error}`); return; }
+        setProfileMsg("Saved!");
+        setTimeout(() => { setShowProfile(false); setProfileMsg(""); }, 600);
       }
 
       function loginSuccess(tok, label) {
@@ -173,7 +207,7 @@
       }
 
       function logout() {
-        clearInterval(pollRef.current);
+        stopTracking();
         localStorage.removeItem("twiggy_token");
         localStorage.removeItem("twiggy_label");
         localStorage.removeItem("twiggy_order");
@@ -198,6 +232,47 @@
         if (res.ok) {
           setPendingPreview(null);
           setCart(await res.json());
+        }
+      }
+
+      function handleStatusUpdate(data) {
+        setOrder(data);
+        if (lastStatusRef.current && lastStatusRef.current !== data.status) {
+          setMessages((prev) => [
+            ...prev,
+            { id: Date.now() + "-st", role: "status", text: `Order ${data.order_id} is now ${data.status.replaceAll("_", " ")}` },
+          ]);
+        }
+        lastStatusRef.current = data.status;
+        if (data.status === "DELIVERED" || data.status === "CANCELLED") stopTracking();
+      }
+
+      function startTracking(orderId, initial) {
+        stopTracking();
+        localStorage.setItem("twiggy_order", orderId);
+        lastStatusRef.current = initial ? initial.status : null;
+        if (initial) setOrder(initial);
+
+        // Primary: SSE push into chat (G3)
+        try {
+          const es = new EventSource(`/api/orders/${orderId}/events?token=${encodeURIComponent(token)}`);
+          es.addEventListener("order_status", (ev) => handleStatusUpdate(JSON.parse(ev.data)));
+          es.onerror = () => {
+            es.close();
+            // Fallback polling if SSE drops
+            if (!pollRef.current) {
+              pollRef.current = setInterval(async () => {
+                const res = await fetch(`/api/track/${orderId}`, { headers: { Authorization: `Bearer ${token}` } });
+                if (res.ok) handleStatusUpdate(await res.json());
+              }, 5000);
+            }
+          };
+          esRef.current = es;
+        } catch {
+          pollRef.current = setInterval(async () => {
+            const res = await fetch(`/api/track/${orderId}`, { headers: { Authorization: `Bearer ${token}` } });
+            if (res.ok) handleStatusUpdate(await res.json());
+          }, 5000);
         }
       }
 
@@ -263,6 +338,9 @@
                 });
               } else if (event === "preview") {
                 setPendingPreview(data);
+              } else if (event === "order") {
+                setPendingPreview(null);
+                startTracking(data.order_id, data);
               } else if (event === "text") {
                 if (!botAdded) {
                   botAdded = true;
@@ -307,27 +385,12 @@
           refreshCart();
           setMessages((prev) => [
             ...prev,
-            { id: Date.now() + "-ok", role: "bot", text: `Order ${data.order_id} placed! Tracking it live on the right.` },
+            { id: Date.now() + "-ok", role: "bot", text: `Order ${data.order_id} placed! Live status updates will appear here.` },
           ]);
-          startPolling(data.order_id, data);
+          startTracking(data.order_id, data);
         } finally {
           setConfirming(false);
         }
-      }
-
-      function startPolling(orderId, initial) {
-        localStorage.setItem("twiggy_order", orderId);
-        if (initial) setOrder(initial);
-        clearInterval(pollRef.current);
-        const poll = async () => {
-          const res = await fetch(`/api/track/${orderId}`, { headers: { Authorization: `Bearer ${token}` } });
-          if (!res.ok) return;
-          const data = await res.json();
-          setOrder(data);
-          if (data.status === "DELIVERED" || data.status === "CANCELLED") clearInterval(pollRef.current);
-        };
-        poll();
-        pollRef.current = setInterval(poll, 5000);
       }
 
       async function handleCancel() {
@@ -337,7 +400,7 @@
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = await res.json();
-        if (res.ok) setOrder(data);
+        if (res.ok) handleStatusUpdate(data);
         else setMessages((prev) => [...prev, { id: Date.now() + "-x", role: "bot", text: `Cancel failed: ${data.error}` }]);
       }
 
@@ -347,9 +410,7 @@
           <div className="min-h-screen flex flex-col items-center justify-center p-4 bg-gradient-to-b from-coral-50/70 via-cream to-cream">
             <div className="w-full max-w-md bg-white rounded-3xl shadow-soft border border-slate-100 p-7">
               <div className="flex items-center gap-3 mb-6">
-                <div className="w-11 h-11 rounded-2xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-xl shadow-md shadow-coral-500/25">
-                  T
-                </div>
+                <div className="w-11 h-11 rounded-2xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-xl shadow-md shadow-coral-500/25">T</div>
                 <div>
                   <h1 className="text-xl font-extrabold tracking-tight text-slate-900">Twiggy Genie</h1>
                   <p className="text-xs text-slate-500">Safe, constraint-aware AI food ordering</p>
@@ -358,14 +419,8 @@
 
               <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl mb-5">
                 {["signup", "login"].map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => { setAuthMode(m); setAuthError(""); }}
-                    className={`py-2 text-xs font-bold rounded-lg transition ${
-                      authMode === m ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"
-                    }`}
-                  >
+                  <button key={m} type="button" onClick={() => { setAuthMode(m); setAuthError(""); }}
+                    className={`py-2 text-xs font-bold rounded-lg transition ${authMode === m ? "bg-white text-slate-900 shadow-sm" : "text-slate-500"}`}>
                     {m === "signup" ? "Create Account" : "Sign In"}
                   </button>
                 ))}
@@ -374,25 +429,13 @@
               <form onSubmit={handleAuth} className="space-y-3.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">Email</label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500 focus:ring-2 focus:ring-coral-100"
-                  />
+                  <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500" />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500 focus:ring-2 focus:ring-coral-100"
-                  />
+                  <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500" />
                 </div>
 
                 {authMode === "signup" && (
@@ -400,102 +443,57 @@
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-xs font-semibold text-slate-600 mb-1">City</label>
-                        <select
-                          value={city}
-                          onChange={(e) => setCity(e.target.value)}
-                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-coral-500"
-                        >
+                        <select value={city} onChange={(e) => setCity(e.target.value)}
+                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-white">
                           {CITIES.map((c) => <option key={c}>{c}</option>)}
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">Default Budget (₹)</label>
-                        <input
-                          type="number"
-                          min="50"
-                          value={budget}
-                          onChange={(e) => setBudget(e.target.value)}
-                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500"
-                        />
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Budget (₹)</label>
+                        <input type="number" min="50" value={budget} onChange={(e) => setBudget(e.target.value)}
+                          className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200" />
                       </div>
                     </div>
-
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Diet Preference</label>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Diet</label>
                       <div className="grid grid-cols-4 gap-1.5">
                         {DIETS.map((d) => (
-                          <button
-                            key={d.id}
-                            type="button"
-                            onClick={() => setDiet(d.id)}
-                            className={`py-2 rounded-xl text-xs font-semibold border transition ${
-                              diet === d.id
-                                ? "bg-coral-500 text-white border-coral-500 shadow-sm"
-                                : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
-                            }`}
-                          >
+                          <button key={d.id} type="button" onClick={() => setDiet(d.id)}
+                            className={`py-2 rounded-xl text-xs font-semibold border transition ${diet === d.id ? "bg-coral-500 text-white border-coral-500" : "bg-white text-slate-600 border-slate-200"}`}>
                             {d.label}
                           </button>
                         ))}
                       </div>
                     </div>
-
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Allergens to Block</label>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">Allergens</label>
                       <div className="flex flex-wrap gap-1.5">
                         {ALLERGENS.map((a) => {
                           const active = allergens.includes(a.id);
                           return (
-                            <button
-                              key={a.id}
-                              type="button"
-                              onClick={() => toggleAllergen(a.id)}
-                              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition ${
-                                active
-                                  ? "bg-slate-900 text-white border-slate-900"
-                                  : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
-                              }`}
-                            >
+                            <button key={a.id} type="button" onClick={() => toggleAllergen(a.id)}
+                              className={`px-2.5 py-1 rounded-full text-xs font-medium border ${active ? "bg-slate-900 text-white border-slate-900" : "bg-slate-50 text-slate-600 border-slate-200"}`}>
                               {active ? "✓ " : ""}{a.label}
                             </button>
                           );
                         })}
                       </div>
                     </div>
-
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">Address (optional)</label>
-                      <input
-                        type="text"
-                        value={address}
-                        onChange={(e) => setAddress(e.target.value)}
-                        placeholder={`${city} centre`}
-                        className="w-full px-3.5 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-coral-500"
-                      />
+                      <input type="text" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={`${city} centre`}
+                        className="w-full px-3.5 py-2 text-sm rounded-xl border border-slate-200" />
                     </div>
                   </div>
                 )}
 
-                {authError && (
-                  <div className="text-xs font-medium text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">
-                    {authError}
-                  </div>
-                )}
+                {authError && <div className="text-xs font-medium text-red-600 bg-red-50 rounded-xl px-3 py-2">{authError}</div>}
 
                 <div className="flex gap-2.5 pt-2">
-                  <button
-                    type="submit"
-                    disabled={authLoading}
-                    className="flex-1 py-2.5 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold shadow-md shadow-coral-500/20 transition disabled:opacity-50"
-                  >
+                  <button type="submit" disabled={authLoading} className="flex-1 py-2.5 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold">
                     {authMode === "signup" ? "Get Started" : "Sign In"}
                   </button>
-                  <button
-                    type="button"
-                    disabled={authLoading}
-                    onClick={handleQuickDemo}
-                    className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold transition"
-                  >
+                  <button type="button" disabled={authLoading} onClick={handleQuickDemo} className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold">
                     Quick Demo
                   </button>
                 </div>
@@ -510,46 +508,104 @@
 
       return (
         <div className="h-screen flex flex-col bg-cream">
-          {/* Top Bar */}
           <header className="h-16 px-6 bg-white/90 backdrop-blur border-b border-slate-200/70 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-lg shadow-sm shadow-coral-500/30">
-                T
-              </div>
+              <div className="w-9 h-9 rounded-xl bg-coral-500 text-white flex items-center justify-center font-extrabold text-lg">T</div>
               <div>
                 <div className="font-extrabold text-slate-900 leading-tight">Twiggy Genie</div>
                 <div className="text-[11px] font-medium text-slate-400">MCP-Powered Food Concierge</div>
               </div>
             </div>
-            <div className="flex items-center gap-3">
-              <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 text-xs font-semibold text-slate-600">
+            <div className="flex items-center gap-2.5">
+              <button onClick={() => setShowProfile(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 transition">
                 <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                {userLabel || "Signed in"}
-              </span>
-              <button
-                onClick={logout}
-                className="px-3.5 py-1.5 rounded-xl text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition"
-              >
+                {city} • {diet.toUpperCase()} • Edit Profile
+              </button>
+              <button onClick={logout} className="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100">
                 Log out
               </button>
             </div>
           </header>
 
+          {/* Profile Editor Modal */}
+          {showProfile && (
+            <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
+              <form onSubmit={saveProfile} className="bg-white rounded-3xl shadow-soft border border-slate-100 p-6 w-full max-w-md space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-extrabold text-base text-slate-900">Your Profile</h2>
+                  <button type="button" onClick={() => setShowProfile(false)} className="text-slate-400 hover:text-slate-700 text-sm font-bold">✕</button>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">City</label>
+                    <select value={city} onChange={(e) => setCity(e.target.value)} className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white">
+                      {CITIES.map((c) => <option key={c}>{c}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Budget (₹)</label>
+                    <input type="number" min="50" value={budget} onChange={(e) => setBudget(e.target.value)} className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200" />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">Diet</label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {DIETS.map((d) => (
+                      <button key={d.id} type="button" onClick={() => setDiet(d.id)}
+                        className={`py-1.5 rounded-xl text-xs font-semibold border ${diet === d.id ? "bg-coral-500 text-white border-coral-500" : "bg-white text-slate-600 border-slate-200"}`}>
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">Allergens</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ALLERGENS.map((a) => {
+                      const active = allergens.includes(a.id);
+                      return (
+                        <button key={a.id} type="button" onClick={() => toggleAllergen(a.id)}
+                          className={`px-2.5 py-1 rounded-full text-xs font-medium border ${active ? "bg-slate-900 text-white border-slate-900" : "bg-slate-50 text-slate-600 border-slate-200"}`}>
+                          {active ? "✓ " : ""}{a.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Delivery Address</label>
+                  <input type="text" value={address} onChange={(e) => setAddress(e.target.value)} className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200" />
+                </div>
+                {profileMsg && <div className="text-xs font-semibold text-emerald-600">{profileMsg}</div>}
+                <button type="submit" className="w-full py-2.5 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold">
+                  Save Profile
+                </button>
+              </form>
+            </div>
+          )}
+
           {/* Content Grid */}
           <div className="flex-1 min-h-0 max-w-7xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 p-4 sm:p-5">
-            {/* Chat Column */}
             <section className="lg:col-span-8 flex flex-col min-h-0 bg-white rounded-3xl shadow-soft border border-slate-100 overflow-hidden">
               <div className="flex-1 overflow-y-auto scrollbar-thin p-5 space-y-3.5">
                 {messages.map((m) => {
+                  if (m.role === "status") {
+                    return (
+                      <div key={m.id} className="flex justify-center">
+                        <span className="px-3.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
+                          ● {m.text}
+                        </span>
+                      </div>
+                    );
+                  }
                   if (m.role === "tool") {
                     return (
                       <details key={m.id} className="group max-w-[85%]">
-                        <summary className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-slate-600 cursor-pointer list-none transition">
+                        <summary className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-slate-600 cursor-pointer list-none">
                           <span className={`w-2 h-2 rounded-full ${m.isError ? "bg-red-500" : m.result ? "bg-emerald-500" : "bg-amber-400 animate-pulse"}`}></span>
                           <span>{m.name}</span>
-                          <span className="text-slate-400 font-normal truncate max-w-[220px]">
-                            {Object.keys(m.args || {}).length ? JSON.stringify(m.args) : ""}
-                          </span>
+                          <span className="text-slate-400 font-normal truncate max-w-[220px]">{Object.keys(m.args || {}).length ? JSON.stringify(m.args) : ""}</span>
                         </summary>
                         <pre className="mt-2 p-3 rounded-2xl bg-slate-900 text-slate-100 text-[11px] overflow-x-auto max-h-48 scrollbar-thin">
                           {m.result ? JSON.stringify(m.result, null, 2) : "Running..."}
@@ -560,13 +616,9 @@
                   const isUser = m.role === "user";
                   return (
                     <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
-                      <div
-                        className={`max-w-[82%] px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
-                          isUser
-                            ? "bg-coral-500 text-white rounded-br-md shadow-sm shadow-coral-500/20"
-                            : "bg-slate-50 text-slate-800 border border-slate-100 rounded-bl-md"
-                        }`}
-                      >
+                      <div className={`max-w-[82%] px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
+                        isUser ? "bg-coral-500 text-white rounded-br-md" : "bg-slate-50 text-slate-800 border border-slate-100 rounded-bl-md"
+                      }`}>
                         {m.text}
                       </div>
                     </div>
@@ -584,56 +636,34 @@
                 <div ref={bottomRef} />
               </div>
 
-              {/* Quick Prompts + Composer */}
               <div className="p-4 border-t border-slate-100 bg-white">
                 <div className="flex gap-2 overflow-x-auto pb-2.5 scrollbar-thin">
                   {QUICK_PROMPTS.map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      disabled={sending}
-                      onClick={() => sendMessage(q)}
-                      className="shrink-0 px-3 py-1.5 rounded-full bg-cream hover:bg-coral-50 hover:text-coral-600 border border-slate-200/80 text-xs font-medium text-slate-600 transition"
-                    >
+                    <button key={q} type="button" disabled={sending} onClick={() => sendMessage(q)}
+                      className="shrink-0 px-3 py-1.5 rounded-full bg-cream hover:bg-coral-50 hover:text-coral-600 border border-slate-200/80 text-xs font-medium text-slate-600">
                       {q}
                     </button>
                   ))}
                 </div>
-                <form
-                  onSubmit={(e) => { e.preventDefault(); sendMessage(); }}
-                  className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-1.5 focus-within:border-coral-500 focus-within:ring-2 focus-within:ring-coral-100 transition"
-                >
-                  <input
-                    type="text"
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    placeholder="Ask Genie for food, edits, or order updates..."
-                    className="flex-1 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={sending || !input.trim()}
-                    className="px-5 py-2 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold shadow-sm shadow-coral-500/25 transition disabled:opacity-40"
-                  >
+                <form onSubmit={(e) => { e.preventDefault(); sendMessage(); }}
+                  className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-1.5 focus-within:border-coral-500">
+                  <input type="text" value={input} onChange={(e) => setInput(e.target.value)}
+                    placeholder="Ask Genie for food, type 'yes' to confirm, or track orders..."
+                    className="flex-1 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none" />
+                  <button type="submit" disabled={sending || !input.trim()}
+                    className="px-5 py-2 rounded-xl bg-coral-500 hover:bg-coral-600 text-white text-sm font-bold disabled:opacity-40">
                     Send
                   </button>
                 </form>
               </div>
             </section>
 
-            {/* Right Sidebar: Cart + Order Tracker */}
             <aside className="lg:col-span-4 flex flex-col gap-4 min-h-0 overflow-y-auto scrollbar-thin">
-              {/* Live Cart Card */}
               <div className="bg-white rounded-3xl shadow-soft border border-slate-100 p-5">
                 <div className="flex items-center justify-between mb-4">
                   <h2 className="font-extrabold text-base text-slate-900">Your Cart</h2>
-                  {cart.eta_minutes > 0 && (
-                    <span className="px-2.5 py-1 rounded-full bg-coral-50 text-coral-600 text-xs font-bold">
-                      ~{cart.eta_minutes} min
-                    </span>
-                  )}
+                  {cart.eta_minutes > 0 && <span className="px-2.5 py-1 rounded-full bg-coral-50 text-coral-600 text-xs font-bold">~{cart.eta_minutes} min</span>}
                 </div>
-
                 {!cart.items || cart.items.length === 0 ? (
                   <div className="py-8 text-center">
                     <div className="text-2xl mb-1">🍽️</div>
@@ -649,32 +679,17 @@
                             <div className="text-xs text-slate-400">₹{it.price} × {it.qty}</div>
                           </div>
                           <div className="flex items-center gap-1.5 bg-slate-100 rounded-xl p-1 shrink-0">
-                            <button
-                              onClick={() => updateQty(it.dish_id, it.qty - 1)}
-                              className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs shadow-sm hover:text-coral-600"
-                            >
-                              −
-                            </button>
+                            <button onClick={() => updateQty(it.dish_id, it.qty - 1)} className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs">−</button>
                             <span className="w-5 text-center text-xs font-bold">{it.qty}</span>
-                            <button
-                              onClick={() => updateQty(it.dish_id, it.qty + 1)}
-                              className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs shadow-sm hover:text-coral-600"
-                            >
-                              +
-                            </button>
+                            <button onClick={() => updateQty(it.dish_id, it.qty + 1)} className="w-6 h-6 rounded-lg bg-white text-slate-700 font-bold text-xs">+</button>
                           </div>
                         </div>
                       ))}
                     </div>
-
                     <div className="mt-3 pt-3 border-t border-dashed border-slate-200 flex items-center justify-between">
                       <span className="text-xs font-semibold text-slate-500">Total</span>
                       <div className="flex items-center gap-2">
-                        {cart.over_budget && (
-                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
-                            Over budget
-                          </span>
-                        )}
+                        {cart.over_budget && <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">Over budget</span>}
                         <span className="text-lg font-extrabold text-slate-900">₹{cart.total}</span>
                       </div>
                     </div>
@@ -685,23 +700,19 @@
                   <div className="mt-4 p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200/70">
                     <p className="text-xs font-semibold text-emerald-900 mb-2.5">
                       {pendingPreview.high_value_acknowledged
-                        ? `Order is ₹${pendingPreview.total} (> ₹2,000). Click once more to confirm.`
+                        ? `Order is ₹${pendingPreview.total} (> ₹2,000). Click once more or reply "yes".`
                         : pendingPreview.needs_high_value_confirmation
                         ? `High-value order (₹${pendingPreview.total}). Needs two confirmations.`
-                        : `Preview ready — ₹${pendingPreview.total}. Confirm to place order.`}
+                        : `Preview ready — ₹${pendingPreview.total}. Click Yes or reply "yes" in chat.`}
                     </p>
-                    <button
-                      disabled={confirming}
-                      onClick={handleConfirm}
-                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition disabled:opacity-50"
-                    >
+                    <button disabled={confirming} onClick={handleConfirm}
+                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50">
                       {pendingPreview.high_value_acknowledged ? "Confirm Again (> ₹2,000)" : "Yes, Place Order"}
                     </button>
                   </div>
                 )}
               </div>
 
-              {/* Live Order Tracker Card */}
               {order && (
                 <div className="bg-white rounded-3xl shadow-soft border border-slate-100 p-5">
                   <div className="flex items-center justify-between mb-3">
@@ -709,41 +720,20 @@
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Live Order</div>
                       <div className="font-extrabold text-sm text-slate-900">{order.order_id}</div>
                     </div>
-                    <span
-                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                        order.status === "CANCELLED"
-                          ? "bg-red-100 text-red-700"
-                          : "bg-emerald-100 text-emerald-700"
-                      }`}
-                    >
+                    <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${order.status === "CANCELLED" ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"}`}>
                       {order.status.replaceAll("_", " ")}
                     </span>
                   </div>
-
                   <div className="grid grid-cols-5 gap-1.5 my-3">
                     {STEPS.map((s, i) => (
-                      <div
-                        key={s}
-                        className={`h-1.5 rounded-full transition-all ${
-                          order.status === "CANCELLED"
-                            ? "bg-red-400"
-                            : i <= stepIdx
-                            ? "bg-emerald-500"
-                            : "bg-slate-200"
-                        }`}
-                      />
+                      <div key={s} className={`h-1.5 rounded-full ${order.status === "CANCELLED" ? "bg-red-400" : i <= stepIdx ? "bg-emerald-500" : "bg-slate-200"}`} />
                     ))}
                   </div>
-
                   <div className="text-xs text-slate-500 mb-3">
                     {order.items.map((i) => `${i.qty}× ${i.name}`).join(", ")} • <strong className="text-slate-800">₹{order.total}</strong>
                   </div>
-
                   {(order.status === "PLACED" || order.status === "ACCEPTED") && (
-                    <button
-                      onClick={handleCancel}
-                      className="w-full py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold transition"
-                    >
+                    <button onClick={handleCancel} className="w-full py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold">
                       Cancel Order
                     </button>
                   )}
